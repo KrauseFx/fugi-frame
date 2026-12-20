@@ -3,12 +3,18 @@ import logging
 import tempfile
 import unittest
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig, load_config
-from app.frameo_output import FrameoController, FrameoTransport, build_frameo_control_app
+from app.frameo_output import (
+    FrameoController,
+    FrameoTransport,
+    _seconds_until_daily_send_time,
+    build_frameo_control_app,
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,7 @@ class FrameoControlTests(unittest.TestCase):
                         "frameo_control_bind": "0.0.0.0",
                         "frameo_control_port": 8767,
                         "frameo_control_token": "test",
+                        "frameo_send_time": "3:00",
                     }
                 ),
                 encoding="utf-8",
@@ -60,6 +67,30 @@ class FrameoControlTests(unittest.TestCase):
         self.assertEqual(config.frameo_control_bind, "0.0.0.0")
         self.assertEqual(config.frameo_control_port, 8767)
         self.assertEqual(config.frameo_control_token, "test")
+        self.assertEqual(config.frameo_send_time, "03:00")
+
+    def test_daily_send_time_waits_until_next_wall_clock_occurrence(self):
+        self.assertEqual(
+            _seconds_until_daily_send_time("03:00", datetime(2026, 5, 19, 2, 30)),
+            30 * 60,
+        )
+        self.assertEqual(
+            _seconds_until_daily_send_time("03:00", datetime(2026, 5, 19, 3, 30)),
+            23 * 60 * 60 + 30 * 60,
+        )
+
+    def test_controller_uses_daily_send_time_when_configured(self):
+        controller = FrameoController(
+            AppConfig(frameo_send_time="03:00", frameo_send_interval_seconds=86400),
+            FakeIndex(),
+            FakeTransport(),
+            logging.getLogger("test"),
+        )
+
+        seconds = controller._seconds_until_next_timer_send()
+
+        self.assertGreater(seconds, 0)
+        self.assertLessEqual(seconds, 24 * 60 * 60)
 
     def test_controller_send_next_pushes_next_cached_photo(self):
         index = FakeIndex()

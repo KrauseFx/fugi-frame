@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -238,7 +239,8 @@ class FrameoController:
 
     def send_next(self, reason: str = "timer") -> Dict[str, Any]:
         with self._send_lock:
-            result = self._index.pick_next()
+            reserve_next = getattr(self._index, "reserve_next", self._index.pick_next)
+            result = reserve_next()
             if result is None:
                 raise RuntimeError("No eligible photos found")
 
@@ -260,6 +262,9 @@ class FrameoController:
                 self._config.frameo_target_height,
             )
             self._transport.push_image(local_path)
+            confirm_displayed = getattr(self._index, "confirm_displayed", None)
+            if confirm_displayed is not None:
+                confirm_displayed(record.uuid)
             return {
                 "ok": True,
                 "reason": reason,
@@ -288,22 +293,56 @@ class FrameoController:
         return {"ok": True, "brightness": round(actual_raw / 255, 4), "raw": actual_raw}
 
     def run(self, once: bool = False) -> None:
+        if once:
+            try:
+                self.send_next(reason="timer")
+            except Exception:
+                self._logger.exception("Frameo send failed")
+                raise
+            return
+
+        if self._config.frameo_send_time:
+            self._logger.info(
+                "Frameo timer configured for daily wall-clock send at %s",
+                self._config.frameo_send_time,
+            )
+            while True:
+                self._wait_for_next_timer_send()
+                try:
+                    self.send_next(reason="timer")
+                except Exception:
+                    self._logger.exception("Frameo send failed")
+            return
+
         while True:
             try:
                 self.send_next(reason="timer")
             except Exception:
                 self._logger.exception("Frameo send failed")
-                if once:
-                    raise
-
-            if once:
-                return
             self._wait_for_next_timer_send()
 
     def _wait_for_next_timer_send(self) -> None:
-        interval = max(self._config.frameo_send_interval_seconds, 1)
-        while self._manual_skip_event.wait(interval):
+        while self._manual_skip_event.wait(self._seconds_until_next_timer_send()):
             self._manual_skip_event.clear()
+
+    def _seconds_until_next_timer_send(self) -> float:
+        if self._config.frameo_send_time:
+            return _seconds_until_daily_send_time(self._config.frameo_send_time)
+        return max(self._config.frameo_send_interval_seconds, 1)
+
+
+def _seconds_until_daily_send_time(send_time: str, now: Optional[datetime] = None) -> float:
+    hour_text, minute_text = send_time.split(":", 1)
+    now = now or datetime.now()
+    target = now.replace(
+        hour=int(hour_text),
+        minute=int(minute_text),
+        second=0,
+        microsecond=0,
+    )
+    if target <= now:
+        target += timedelta(days=1)
+    return max((target - now).total_seconds(), 1)
 
 
 def build_frameo_control_app(controller: Any, token: str) -> FastAPI:

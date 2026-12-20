@@ -21,10 +21,13 @@ class AppConfig:
     immich_person_allowlist: List[str] = field(default_factory=list)
     immich_person_match_mode: str = "any"  # "any" or "all"
     orientation_allowlist: List[str] = field(default_factory=list)  # landscape, portrait, square
+    date_start: str = ""  # optional ISO date/datetime, inclusive
+    date_end: str = ""  # optional ISO date/datetime, exclusive
     camera_make_allowlist: List[str] = field(default_factory=lambda: ["FUJIFILM"])
     camera_model_allowlist: List[str] = field(default_factory=list)
     session_gap_minutes: int = 10
-    selection_mode: str = "shuffle"  # "shuffle" or "random"
+    selection_mode: str = "shuffle"  # "shuffle", "random" or "photo_shuffle"
+    selection_state_dir: str = ""  # photo_shuffle state; defaults to cache_dir
     avoid_consecutive_sessions: bool = True
     change_interval_seconds: int = 120
     transition_ms: int = 1200
@@ -45,6 +48,7 @@ class AppConfig:
     frameo_fit_mode: str = "cover"
     frameo_jpeg_quality: int = 85
     frameo_send_interval_seconds: int = 120
+    frameo_send_time: Optional[str] = None
     frameo_delete_all_images_before_push: bool = False
     frameo_control_enabled: bool = False
     frameo_control_bind: str = "127.0.0.1"
@@ -79,10 +83,13 @@ def load_config(path: Optional[str] = None) -> AppConfig:
             orientation_allowlist=_normalize_orientation_allowlist(
                 data.get("orientation_allowlist", defaults.orientation_allowlist)
             ),
+            date_start=str(data.get("date_start", defaults.date_start) or ""),
+            date_end=str(data.get("date_end", defaults.date_end) or ""),
             camera_make_allowlist=data.get("camera_make_allowlist", defaults.camera_make_allowlist),
             camera_model_allowlist=data.get("camera_model_allowlist", defaults.camera_model_allowlist),
             session_gap_minutes=int(data.get("session_gap_minutes", defaults.session_gap_minutes)),
             selection_mode=data.get("selection_mode", defaults.selection_mode),
+            selection_state_dir=str(data.get("selection_state_dir", defaults.selection_state_dir) or ""),
             avoid_consecutive_sessions=bool(
                 data.get("avoid_consecutive_sessions", defaults.avoid_consecutive_sessions)
             ),
@@ -110,6 +117,9 @@ def load_config(path: Optional[str] = None) -> AppConfig:
             frameo_jpeg_quality=int(data.get("frameo_jpeg_quality", defaults.frameo_jpeg_quality)),
             frameo_send_interval_seconds=int(
                 data.get("frameo_send_interval_seconds", defaults.frameo_send_interval_seconds)
+            ),
+            frameo_send_time=_normalize_frameo_send_time(
+                data.get("frameo_send_time", defaults.frameo_send_time)
             ),
             frameo_delete_all_images_before_push=bool(
                 data.get(
@@ -141,6 +151,8 @@ def load_config(path: Optional[str] = None) -> AppConfig:
     env_orientation_allowlist = _parse_env_list(
         "FUGI_FRAME_ORIENTATION_ALLOWLIST", "FUJI_FRAME_ORIENTATION_ALLOWLIST"
     )
+    env_date_start = _get_env("FUGI_FRAME_DATE_START", "FUJI_FRAME_DATE_START")
+    env_date_end = _get_env("FUGI_FRAME_DATE_END", "FUJI_FRAME_DATE_END")
     env_output_mode = _get_env("FUGI_FRAME_OUTPUT_MODE", "FUJI_FRAME_OUTPUT_MODE")
     env_frameo_device_host = _get_env(
         "FUGI_FRAME_FRAMEO_DEVICE_HOST", "FUJI_FRAME_FRAMEO_DEVICE_HOST"
@@ -168,6 +180,10 @@ def load_config(path: Optional[str] = None) -> AppConfig:
     env_frameo_send_interval_seconds = _parse_env_int(
         "FUGI_FRAME_FRAMEO_SEND_INTERVAL_SECONDS",
         "FUJI_FRAME_FRAMEO_SEND_INTERVAL_SECONDS",
+    )
+    env_frameo_send_time = _get_env(
+        "FUGI_FRAME_FRAMEO_SEND_TIME",
+        "FUJI_FRAME_FRAMEO_SEND_TIME",
     )
     env_frameo_delete_all_images_before_push = _parse_env_bool(
         "FUGI_FRAME_FRAMEO_DELETE_ALL_IMAGES_BEFORE_PUSH",
@@ -203,6 +219,10 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         config.immich_person_match_mode = _normalize_match_mode(env_immich_person_match_mode)
     if env_orientation_allowlist is not None:
         config.orientation_allowlist = _normalize_orientation_allowlist(env_orientation_allowlist)
+    if env_date_start is not None:
+        config.date_start = env_date_start.strip()
+    if env_date_end is not None:
+        config.date_end = env_date_end.strip()
     if env_frameo_device_host is not None:
         config.frameo_device_host = env_frameo_device_host
     if env_frameo_device_port is not None:
@@ -223,6 +243,8 @@ def load_config(path: Optional[str] = None) -> AppConfig:
         config.frameo_jpeg_quality = env_frameo_jpeg_quality
     if env_frameo_send_interval_seconds is not None:
         config.frameo_send_interval_seconds = env_frameo_send_interval_seconds
+    if env_frameo_send_time is not None:
+        config.frameo_send_time = _normalize_frameo_send_time(env_frameo_send_time)
     if env_frameo_delete_all_images_before_push is not None:
         config.frameo_delete_all_images_before_push = env_frameo_delete_all_images_before_push
     if env_frameo_control_enabled is not None:
@@ -261,6 +283,25 @@ def _normalize_orientation_allowlist(value: object) -> List[str]:
         if orientation in allowed and orientation not in normalized:
             normalized.append(orientation)
     return normalized
+
+
+def _normalize_frameo_send_time(value: object) -> Optional[str]:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 2:
+        raise ValueError("frameo_send_time must use HH:MM, for example 03:00")
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError as exc:
+        raise ValueError("frameo_send_time must use numeric HH:MM, for example 03:00") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("frameo_send_time must be a valid 24-hour HH:MM time")
+    return f"{hour:02d}:{minute:02d}"
 
 
 def _get_env(*keys: str) -> Optional[str]:
