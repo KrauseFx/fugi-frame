@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import os
 import random
@@ -5,7 +7,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time as datetime_time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import httpx
@@ -99,6 +101,8 @@ class ApplePhotosSource:
                 missing_paths += 1
                 continue
             if not _matches_local_photo_orientation(photo, path, self._config.orientation_allowlist):
+                continue
+            if not _matches_date_range(photo.date, self._config.date_start, self._config.date_end):
                 continue
 
             records.append(
@@ -207,6 +211,14 @@ class ImmichSource:
                         ):
                             continue
 
+                        date_value = asset.get("localDateTime") or asset.get("fileCreatedAt")
+                        date = _parse_iso_datetime(date_value)
+                        if date is None:
+                            continue
+
+                        if not _matches_date_range(date, self._config.date_start, self._config.date_end):
+                            continue
+
                         if people_filter_enabled and not _matches_immich_people_filter(
                             asset,
                             self._config.immich_person_allowlist,
@@ -216,11 +228,6 @@ class ImmichSource:
 
                         asset_id = str(asset.get("id") or "").strip()
                         if not asset_id:
-                            continue
-
-                        date_value = asset.get("fileCreatedAt")
-                        date = _parse_iso_datetime(date_value)
-                        if date is None:
                             continue
 
                         # Parse make/model from originalPath: .../admin/{make}/{model}/lens/file.jpg
@@ -258,7 +265,7 @@ class ImmichSource:
 
 class LibraryIndex:
     def __init__(self, config: AppConfig):
-        if config.selection_mode not in {"shuffle", "random"}:
+        if config.selection_mode not in {"shuffle", "random", "photo_shuffle"}:
             config.selection_mode = "shuffle"
         self._config = config
         self._lock = threading.Lock()
@@ -267,6 +274,28 @@ class LibraryIndex:
         self._last_indexed: Optional[datetime] = None
         self._missing_paths: int = 0
         self._session_order: List[int] = []
+        self._photo_order: List[str] = []
+        self._photo_rng = random.Random(config.random_seed)
+        self._photo_seen: set = set()
+        self._last_photo: Optional[str] = None
+        self._photo_sessions: Dict[str, int] = {}
+        scope = {
+            key: getattr(config, key)
+            for key in (
+                "source", "immich_url", "immich_person_allowlist",
+                "immich_person_match_mode", "orientation_allowlist",
+                "date_start", "date_end", "camera_make_allowlist",
+                "camera_model_allowlist",
+            )
+        }
+        self._photo_scope = hashlib.sha256(
+            json.dumps(scope, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        self._photo_state_path = os.path.join(
+            os.path.abspath(os.path.expanduser(config.selection_state_dir))
+            if config.selection_state_dir else config.cache_dir_expanded,
+            f"photo-shuffle-{self._photo_scope}.json",
+        )
         self._last_session: Optional[int] = None
         self._history: List[Tuple[int, str]] = []
         self._history_index: int = -1
@@ -279,6 +308,8 @@ class LibraryIndex:
             random.seed(config.random_seed)
 
         self._logger = logging.getLogger("fugi_frame")
+        if config.selection_mode == "photo_shuffle":
+            self._load_photo_state()
 
     @property
     def stats(self) -> Dict[str, object]:
@@ -291,6 +322,8 @@ class LibraryIndex:
                 "scanned": self._scan_count,
                 "total": self._scan_total,
                 "matched": self._matched_count,
+                "selection_mode": self._config.selection_mode,
+                "shuffle_remaining": len(self._photo_order),
             }
 
     def rebuild(self) -> None:
@@ -317,6 +350,12 @@ class LibraryIndex:
         with self._lock:
             self._photos_by_uuid = {r.uuid: r for r in records}
             self._sessions = [[r.uuid for r in session] for session in sessions]
+            self._photo_sessions = {
+                photo_uuid: i for i, session in enumerate(self._sessions)
+                for photo_uuid in session
+            }
+            if self._config.selection_mode == "photo_shuffle":
+                self._sync_photo_order()
             self._last_indexed = datetime.now()
             self._missing_paths = missing_paths
             self._session_order = []
@@ -328,16 +367,30 @@ class LibraryIndex:
             self._matched_count = matched_count
 
         self._logger.info(
-            "Indexing complete. Matched=%d Sessions=%d MissingPaths=%d Duration=%.1fs",
+            "Indexing complete. Matched=%d Sessions=%d MissingPaths=%d Duration=%.1fs Selection=%s ShuffleRemaining=%d",
             len(records),
             len(sessions),
             missing_paths,
             time.time() - start,
+            self._config.selection_mode,
+            len(self._photo_order),
         )
 
     def pick_next(self) -> Optional[Tuple[int, PhotoRecord]]:
         with self._lock:
             return self._pick_next_record()
+
+    def reserve_next(self) -> Optional[Tuple[int, PhotoRecord]]:
+        """Keep a Frameo photo queued until its transport confirms delivery."""
+        with self._lock:
+            if self._config.selection_mode == "photo_shuffle":
+                return self._peek_photo_shuffle_record() if self._sessions else None
+            return self._pick_next_record()
+
+    def confirm_displayed(self, photo_uuid: str) -> None:
+        with self._lock:
+            if self._config.selection_mode == "photo_shuffle":
+                self._commit_photo(photo_uuid)
 
     def next_with_history(self) -> Optional[Tuple[int, PhotoRecord]]:
         with self._lock:
@@ -393,6 +446,10 @@ class LibraryIndex:
     def _pick_next_record(self) -> Optional[Tuple[int, PhotoRecord]]:
         if not self._sessions:
             return None
+        if self._config.selection_mode == "photo_shuffle":
+            result = self._peek_photo_shuffle_record()
+            self._commit_photo(result[1].uuid)
+            return result
         session_index = self._pick_session_index()
         session = self._sessions[session_index]
         photo_uuid = random.choice(session)
@@ -400,6 +457,86 @@ class LibraryIndex:
         if record is None:
             return None
         return session_index, record
+
+    def _load_photo_state(self) -> None:
+        try:
+            with open(self._photo_state_path, encoding="utf-8") as state_file:
+                state = json.load(state_file)
+        except FileNotFoundError:
+            return
+        if state.get("version") != 1 or state.get("scope") != self._photo_scope:
+            raise ValueError("Photo shuffle state has an unsupported version or scope")
+        order, seen, last = state.get("remaining"), state.get("seen"), state.get("last")
+        if (
+            not isinstance(order, list) or not isinstance(seen, list)
+            or not all(isinstance(value, str) for value in order + seen)
+            or len(order) != len(set(order)) or len(seen) != len(set(seen))
+            or set(order).intersection(seen)
+            or (last is not None and not isinstance(last, str))
+        ):
+            raise ValueError("Photo shuffle state is invalid; refusing to forget progress")
+        self._photo_order, self._photo_seen, self._last_photo = order, set(seen), last
+        self._logger.info(
+            "Restored photo shuffle. Remaining=%d Seen=%d", len(order), len(seen)
+        )
+
+    def _write_photo_state(self, order: List[str], seen: set, last: Optional[str]) -> None:
+        directory = os.path.dirname(self._photo_state_path)
+        os.makedirs(directory, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False
+            ) as state_file:
+                temporary_path = state_file.name
+                json.dump({
+                    "version": 1, "scope": self._photo_scope,
+                    "remaining": order, "seen": sorted(seen), "last": last,
+                }, state_file)
+                state_file.flush()
+                os.fsync(state_file.fileno())
+            os.replace(temporary_path, self._photo_state_path)
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.remove(temporary_path)
+
+    def _sync_photo_order(self) -> None:
+        # An empty refresh must not erase an otherwise valid rotation.
+        if not self._photos_by_uuid:
+            return
+        order = [
+            photo_uuid for photo_uuid in self._photo_order
+            if photo_uuid in self._photos_by_uuid and photo_uuid not in self._photo_seen
+        ]
+        queued = set(order)
+        added = [
+            photo_uuid for photo_uuid in self._photos_by_uuid
+            if photo_uuid not in self._photo_seen and photo_uuid not in queued
+        ]
+        self._photo_rng.shuffle(added)
+        order = added + order
+        if order != self._photo_order:
+            self._write_photo_state(order, self._photo_seen, self._last_photo)
+            self._photo_order = order
+
+    def _peek_photo_shuffle_record(self) -> Tuple[int, PhotoRecord]:
+        if not self._photo_order:
+            order = list(self._photos_by_uuid)
+            self._photo_rng.shuffle(order)
+            if len(order) > 1 and order[-1] == self._last_photo:
+                order[0], order[-1] = order[-1], order[0]
+            self._write_photo_state(order, set(), self._last_photo)
+            self._photo_order, self._photo_seen = order, set()
+        photo_uuid = self._photo_order[-1]
+        return self._photo_sessions[photo_uuid], self._photos_by_uuid[photo_uuid]
+
+    def _commit_photo(self, photo_uuid: str) -> None:
+        if photo_uuid not in self._photo_order:
+            return
+        order = [value for value in self._photo_order if value != photo_uuid]
+        seen = self._photo_seen | {photo_uuid}
+        self._write_photo_state(order, seen, photo_uuid)
+        self._photo_order, self._photo_seen, self._last_photo = order, seen, photo_uuid
 
     def _set_scan_progress(self, total: int, scanned: int, matched: int) -> None:
         with self._lock:
@@ -709,6 +846,43 @@ def _parse_iso_datetime(value: object) -> Optional[datetime]:
         return datetime.fromisoformat(parsed)
     except ValueError:
         return None
+
+
+def _parse_filter_datetime(value: str, *, end: bool = False) -> Optional[datetime]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = f"{raw[:-1]}+00:00"
+    try:
+        if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+            parsed_date = datetime.fromisoformat(raw).date()
+            return datetime.combine(parsed_date, datetime_time.min)
+        return datetime.fromisoformat(raw)
+    except ValueError as exc:
+        label = "date_end" if end else "date_start"
+        raise ValueError(f"{label} must be an ISO date or datetime") from exc
+
+
+def _matches_date_range(date: datetime, start: str, end: str) -> bool:
+    start_dt = _parse_filter_datetime(start)
+    end_dt = _parse_filter_datetime(end, end=True)
+    comparable = date
+    if comparable.tzinfo is not None:
+        if start_dt is not None and start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=comparable.tzinfo)
+        if end_dt is not None and end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=comparable.tzinfo)
+    elif start_dt is not None and start_dt.tzinfo is not None:
+        comparable = comparable.replace(tzinfo=start_dt.tzinfo)
+    elif end_dt is not None and end_dt.tzinfo is not None:
+        comparable = comparable.replace(tzinfo=end_dt.tzinfo)
+
+    if start_dt is not None and comparable < start_dt:
+        return False
+    if end_dt is not None and comparable >= end_dt:
+        return False
+    return True
 
 
 def _render_image(image: Image.Image, width: int, height: int, fit_mode: str) -> Image.Image:

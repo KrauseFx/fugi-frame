@@ -54,8 +54,10 @@ curl http://localhost:8765/api/status
 ## Configuration
 Edit `config.json`:
 - `session_gap_minutes`: time gap that starts a new shoot session.
-- `selection_mode`: `shuffle` (default) or `random`.
+- `selection_mode`: `shuffle` (default), `random`, or `photo_shuffle`.
+- `selection_state_dir`: optional durable state directory for `photo_shuffle`; defaults to `cache_dir`. Keep it outside the image cache if you periodically clear that cache.
 - `change_interval_seconds`: time between photos.
+- `frameo_send_time`: optional `HH:MM` wall-clock time for Frameo output; set `"03:00"` for one daily physical-frame update at 3 a.m. instead of “24 hours after process start”.
 - `transition_ms`: fade duration.
 - `fit_mode`: `cover` (default) or `contain`.
 - `max_image_width` / `max_image_height`: cached image size.
@@ -69,6 +71,9 @@ Edit `config.json`:
 - Both sources can filter by effective image orientation after EXIF rotation:
   - `orientation_allowlist`: optional list containing `landscape`, `portrait`, and/or `square`.
   - Use `["landscape"]` for wide displays to avoid portrait photos being heavily center-cropped.
+- Both sources can filter by photo date:
+  - `date_start`: optional inclusive ISO date/datetime.
+  - `date_end`: optional exclusive ISO date/datetime.
 - Immich can also filter by people metadata:
   - `immich_person_allowlist`: optional Immich person IDs or exact person names.
   - `immich_person_match_mode`: `any` (default, at least one allowed person appears) or `all` (every allowed person appears).
@@ -108,6 +113,22 @@ You can also override via env vars:
 FUGI_FRAME_ORIENTATION_ALLOWLIST=landscape python3 -m app.main --config config.json
 ```
 
+### Date filter
+For a single day, use an inclusive start and exclusive end:
+
+```json
+{
+  "date_start": "2026-07-11",
+  "date_end": "2026-07-12"
+}
+```
+
+You can also override via env vars:
+
+```
+FUGI_FRAME_DATE_START=2026-07-11 FUGI_FRAME_DATE_END=2026-07-12 python3 -m app.main --config config.json
+```
+
 ### Camera filter
 By default, the app only indexes photos whose camera make matches `FUJIFILM`.
 To customize:
@@ -121,6 +142,21 @@ To customize:
   ```
 
 ## Randomization logic
+For an album where every photo should appear before any repeats, use `selection_mode: "photo_shuffle"`. This gives each eligible photo one turn per randomized cycle, independent of shoot-session size. Progress is saved atomically and survives hourly index refreshes and process restarts. Different source/filter configurations have separate rotations; newly eligible photos join the unfinished cycle, and ineligible photos are never selected. The previous cycle's last photo is not immediately repeated unless only one photo is eligible.
+
+For Frameo output, a photo stays queued until the ADB push succeeds, so a failed download or push does not silently skip it. A crash after physical delivery but before the state commit can retry that photo. Invalid state or a failed state write is surfaced instead of silently discarding rotation history.
+
+Example for durable album rotation:
+
+```json
+{
+  "selection_mode": "photo_shuffle",
+  "selection_state_dir": "~/.fugi-frame/shuffle"
+}
+```
+
+The original session-balanced modes remain available unchanged:
+
 The goal is to avoid oversampling large shoots while still keeping the display fresh:
 
 - **Session grouping**: Photos are sorted by capture time and grouped into sessions using `session_gap_minutes`. Each session represents a shoot.
